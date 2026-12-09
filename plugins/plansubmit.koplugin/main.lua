@@ -12,7 +12,10 @@ plan plus its Ink Away note to the `plans-kindle` host plugin:
 
 Submissions that cannot be delivered (no Wi-Fi, host asleep, wrong token) stay
 queued on the device in `QUEUE_DIR` and are retried by "Submit all queued" or by
-the next successful submit.
+the next successful submit. On failure the plugin also writes the old
+`<plans>/.review/<plan>.ready` sentinel, so a host that can still reach the
+device over SSH learns about the review even when the push never landed. A
+successful push writes no sentinel: one tap, one signal.
 
 Config lives in `CONFIG_FILE` and is written by `install.sh`:
 
@@ -203,6 +206,27 @@ local function enqueue(plan, body)
     return writeFile(target, body)
 end
 
+--- Legacy handshake: `<plans>/.review/<plan>.ready`, the marker the host's
+--- `plans_kindle_reviews` sweep polls over SSH. Written only when the push
+--- failed, so one tap never produces two signals.
+--- @param plan plan stem
+--- @param doc_path absolute path of the plan document
+--- @return true when the marker was written
+local function writeReviewMarker(plan, doc_path)
+    if not plan or not doc_path then
+        return false
+    end
+    local dir = PLANS_DIR .. "/.review"
+    os.execute(string.format("mkdir -p %q", dir))
+    local body = string.format(
+        '{"plan":"%s","at":%d,"doc":"%s","note":"review-request"}',
+        jsonEscape(plan),
+        os.time(),
+        jsonEscape(doc_path)
+    )
+    return writeFile(dir .. "/" .. plan .. ".ready", body)
+end
+
 function Plansubmit:showMessage(text, timeout)
     UIManager:show(InfoMessage:new{
         text = text,
@@ -216,7 +240,9 @@ end
 --- @param notify whether to report success
 function Plansubmit:deliver(plan, body, notify)
     local config = loadConfig()
+    local doc_path = body:match('"doc":"([^"]*)"')
     if not config then
+        writeReviewMarker(plan, doc_path)
         if enqueue(plan, body) then
             self:showMessage(T(_("No host configured, so %1 is queued."), plan), 5)
         else
@@ -232,6 +258,7 @@ function Plansubmit:deliver(plan, body, notify)
         return true
     end
     enqueue(plan, body)
+    writeReviewMarker(plan, doc_path)
     local reason = ok and T(_("host answered %1"), tostring(code)) or _("network unreachable")
     self:showMessage(T(_("%1 not delivered (%2); queued for later."), plan, reason), 6)
     return false

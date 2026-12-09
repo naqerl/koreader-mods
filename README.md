@@ -83,7 +83,12 @@ Delivery goes to `POST /plans-kindle/api/submit` (host plugin
 on the host lists them. When the network is down, the token is wrong, or the
 host is unreachable, the payload is written to
 `/mnt/us/koreader/settings/plansubmit-queue/` and retried later — nothing is
-lost.
+lost. The same failure also drops the legacy
+`/mnt/us/documents/plans/.review/<plan>.ready` sentinel, so a host that can
+still SSH into the Kindle notices the review even though the push never landed;
+a successful push writes no sentinel, so one tap produces exactly one signal.
+This replaces the older `plansreview.koplugin` item *Done redacting — ready for
+review*, which only ever wrote that sentinel and left the note to be pulled.
 
 `install.sh` generates the bearer token on the host
 (`~/.dsh/plugin-data/plans-kindle/submit-token`), copies the plugin to
