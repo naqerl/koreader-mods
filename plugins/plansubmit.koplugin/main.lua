@@ -17,7 +17,15 @@ the next successful submit. On failure the plugin also writes the old
 device over SSH learns about the review even when the push never landed. A
 successful push writes no sentinel: one tap, one signal.
 
-Config lives in `CONFIG_FILE` and is written by `install.sh`:
+A second, independent target is **scribe**: "Submit note to scribe" posts the open
+plan's markdown together with its raw `.inkaway` note to
+`<base>/v1/annotations/ink`, so scribe can publish `review.annotation` for it.
+That target has its own config file (`SCRIBE_CONFIG_FILE`, two plain lines: the
+base URL and the device token), so the host setup above is untouched. Anything
+scribe does not accept is written as the finished JSON body to
+`SCRIBE_SPOOL_DIR` and retried by "Retry spooled scribe submissions".
+
+Host config lives in `CONFIG_FILE` and is written by `install.sh`:
 
     return {
         url = "https://dsh.naqerl.com/plans-kindle/api/submit",
@@ -38,6 +46,12 @@ local _ = require("gettext")
 local T = require("ffi/util").template
 
 local PLANS_DIR = "/mnt/us/documents/plans"
+
+-- Scribe: a second submit target, configured out of band on the device.
+local SCRIBE_CONFIG_FILE = "/mnt/us/koreader/plansubmit/scribe.txt"
+local SCRIBE_SPOOL_DIR = "/mnt/us/koreader/plansubmit/spool"
+local SCRIBE_ENDPOINT = "/v1/annotations/ink"
+local INK_AWAY_NOTES_DIR = "/mnt/us/koreader/ink away/Book notes"
 
 local Plansubmit = WidgetContainer:extend{
     name = "plansubmit",
@@ -240,6 +254,242 @@ local function writeReviewMarker(plan, doc_path)
     return writeFile(dir .. "/" .. plan .. ".ready", body)
 end
 
+------------------------------------------------------------------------------
+-- Scribe
+--
+-- scribe takes the markdown and the raw `.inkaway` file as plain JSON strings,
+-- so these payloads use a complete JSON escaper instead of `jsonEscape` above
+-- (which folds the note's newlines in the short host fields).
+------------------------------------------------------------------------------
+
+local JSON_ESCAPES = {
+    ['"'] = '\\"',
+    ["\\"] = "\\\\",
+    ["\b"] = "\\b",
+    ["\f"] = "\\f",
+    ["\n"] = "\\n",
+    ["\r"] = "\\r",
+    ["\t"] = "\\t",
+}
+
+--- One quoted JSON string; control characters become escapes, so a multi-line
+--- Lua table stays valid JSON instead of collapsing to spaces.
+--- @param text string
+--- @return string quoted JSON string
+local function jsonString(text)
+    local escaped = tostring(text):gsub('[%z\1-\31\\"]', function(ch)
+        return JSON_ESCAPES[ch] or string.format("\\u%04x", ch:byte())
+    end)
+    return '"' .. escaped .. '"'
+end
+
+local function trim(text)
+    return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+--- Parse the two-line scribe config: base URL, then device token.
+--- @param text file content
+--- @return config table, or nil and "format" | "url"
+local function parseScribeConfig(text)
+    text = text:gsub("^\239\187\191", "") -- UTF-8 BOM from a desktop editor
+    local base, token
+    for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+        line = trim(line:gsub("\r$", ""))
+        if line ~= "" then
+            if not base then
+                base = line
+            elseif not token then
+                token = line
+            end
+        end
+        if base and token then
+            break
+        end
+    end
+    if not base or not token then
+        return nil, "format"
+    end
+    if not base:match("^https?://[^%s/]+") then
+        return nil, "url"
+    end
+    base = base:gsub("/+$", "")
+    -- tolerate a pasted full endpoint rather than posting to it twice
+    local url = base:match("/v1/annotations/ink$") and base or base .. SCRIBE_ENDPOINT
+    return { base = base, url = url, token = token }
+end
+
+--- The scribe config, or nil plus a message that says what to fix.
+local function loadScribeConfig()
+    local text = readFile(SCRIBE_CONFIG_FILE)
+    if not text then
+        return nil, T(
+            _("Scribe is not configured: create %1 with the base URL on line 1 and the device token on line 2."),
+            SCRIBE_CONFIG_FILE
+        )
+    end
+    local config, problem = parseScribeConfig(text)
+    if config then
+        return config
+    end
+    if problem == "url" then
+        return nil, T(_("%1: line 1 must be an http(s) base URL."), SCRIBE_CONFIG_FILE)
+    end
+    return nil, T(_("%1 needs two lines: the base URL and the device token."), SCRIBE_CONFIG_FILE)
+end
+
+--- Candidate paths for the Ink Away file a sidecar pointer names.
+--- @param target path stored in the pointer
+--- @param doc_path the plan document
+local function pointerCandidates(target, doc_path)
+    if target:sub(1, 1) == "/" then
+        return { target }
+    end
+    target = target:gsub("^%./", "")
+    return {
+        DataStorage:getDataDir() .. "/" .. target,
+        (doc_path:match("^(.*)/") or PLANS_DIR) .. "/" .. target,
+        "/mnt/us/documents/" .. target,
+    }
+end
+
+--- The Ink Away note for a plan: the `.sdr/inkaway.lua` pointer first, then the
+--- per-document file under `INK_AWAY_NOTES_DIR`.
+--- @return path, content, expected paths (for the "no note" dialog)
+local function scribeNoteFor(doc_path, topic)
+    local pointer_path = doc_path:gsub("%.md$", "") .. ".sdr/inkaway.lua"
+    local fallback_path = INK_AWAY_NOTES_DIR .. "/" .. topic .. ".inkaway"
+    local expected = { pointer = pointer_path, fallback = fallback_path }
+    local pointer = readFile(pointer_path)
+    if pointer then
+        local target = pointer:match('%["notes"%]%s*=%s*"([^"]+)"')
+            or pointer:match('%f[%w]notes%f[%W]%s*=%s*"([^"]+)"')
+        if target then
+            for _, candidate in ipairs(pointerCandidates(target, doc_path)) do
+                local content = readFile(candidate)
+                if content then
+                    return candidate, content, expected
+                end
+            end
+        end
+    end
+    local content = readFile(fallback_path)
+    if content then
+        return fallback_path, content, expected
+    end
+    return nil, nil, expected
+end
+
+--- Page count declared by a v2 Ink Away file (`["toc"]={["n"]=3,...}`), when it
+--- is cheap to read. Older single-canvas files return nil and the field is left
+--- out rather than guessed.
+local function inkawayPageCount(note)
+    if not note then
+        return nil
+    end
+    local count = note:match('%["toc"%]%s*=%s*{%s*%["n"%]%s*=%s*(%d+)')
+        or note:match('%f[%w]toc%f[%W]%s*=%s*{%s*n%s*=%s*(%d+)')
+    count = tonumber(count)
+    if count and count > 0 and count <= 10000 then
+        return count
+    end
+    return nil
+end
+
+local function scribePayload(topic, markdown, note)
+    local fields = {
+        '"topic":' .. jsonString(topic),
+        '"intent":"revise"',
+        '"md":' .. jsonString(markdown),
+        '"note":' .. jsonString(note),
+    }
+    local pages = inkawayPageCount(note)
+    if pages then
+        fields[#fields + 1] = string.format('"pages":%d', pages)
+    end
+    return "{" .. table.concat(fields, ",") .. "}"
+end
+
+--- POST a JSON body; every socket call stays inside pcall, so a broken network
+--- stack can only turn into "not delivered" and the spool fallback.
+local function postJsonTo(config, body)
+    local target = config.url:match("^https://") and socket_https or socket_http
+    local sink = {}
+    local call_ok, answer, answer_code = pcall(target.request, {
+        url = config.url,
+        method = "POST",
+        headers = {
+            ["Content-Type"] = "application/json",
+            ["Accept"] = "application/json",
+            ["Content-Length"] = tostring(#body),
+            ["Authorization"] = "Bearer " .. config.token,
+        },
+        source = ltn12.source.string(body),
+        sink = ltn12.sink.table(sink),
+    })
+    if not call_ok then
+        return false, 0, tostring(answer)
+    end
+    if not answer then
+        return false, 0, tostring(answer_code)
+    end
+    return true, tonumber(answer_code) or 0, table.concat(sink)
+end
+
+--- The name for a spool entry; anything a file name cannot hold becomes "_".
+local function spoolName(topic, stamp)
+    return topic:gsub("[^%w%-%._]", "_") .. "-" .. stamp .. ".json"
+end
+
+--- Write a failed submission to the spool, never overwriting an earlier one.
+--- @return spool path, or nil when the spool is not writable
+local function spoolScribe(topic, body)
+    os.execute(string.format("mkdir -p %q", SCRIBE_SPOOL_DIR))
+    local stamp = os.time()
+    local path
+    for _ = 1, 20 do
+        path = SCRIBE_SPOOL_DIR .. "/" .. spoolName(topic, stamp)
+        local existing = io.open(path, "rb")
+        if not existing then
+            break
+        end
+        existing:close()
+        stamp = stamp + 1
+    end
+    if not writeFile(path, body) then
+        return nil
+    end
+    return path
+end
+
+--- Spooled file names, oldest first (the epoch suffix sorts with them).
+local function listScribeSpool()
+    local names = {}
+    local ok, pipe = pcall(io.popen, string.format("ls -1 %q 2>/dev/null", SCRIBE_SPOOL_DIR))
+    if not ok or not pipe then
+        return names
+    end
+    for line in pipe:lines() do
+        if line:match("^[^/]+%.json$") then
+            names[#names + 1] = line
+        end
+    end
+    pipe:close()
+    table.sort(names)
+    return names
+end
+
+--- The `id` scribe returns; nil when the body has none.
+local function responseId(response)
+    if type(response) ~= "string" then
+        return nil
+    end
+    local id = response:match('"id"%s*:%s*"([^"]*)"') or response:match('"id"%s*:%s*(%d+)')
+    if id and id ~= "" then
+        return id
+    end
+    return nil
+end
+
 function Plansubmit:showMessage(text, timeout)
     UIManager:show(InfoMessage:new{
         text = text,
@@ -327,6 +577,127 @@ function Plansubmit:flushQueue()
     end)
 end
 
+--- The current network state as a boolean that never throws; an unknown state
+--- counts as offline so nothing waits on a socket that cannot work.
+local function networkOnline()
+    local ok, state = pcall(function()
+        return NetworkMgr:isOnline()
+    end)
+    return ok and state and true or false
+end
+
+--- Submit the open plan plus its Ink Away note to scribe.
+function Plansubmit:submitToScribe()
+    local doc_path = self.ui and self.ui.document and self.ui.document.file
+    if not doc_path then
+        self:showMessage(_("Open a plan first."), 3)
+        return
+    end
+    if not doc_path:match("%.md$") then
+        self:showMessage(_("The open document is not a .md plan."), 4)
+        return
+    end
+    if doc_path:sub(1, #PLANS_DIR + 1) ~= PLANS_DIR .. "/" then
+        self:showMessage(T(_("Scribe only takes plans from %1."), PLANS_DIR), 5)
+        return
+    end
+    local topic = planName(doc_path)
+    if not topic or topic == "" then
+        self:showMessage(_("Could not work out the plan name."), 4)
+        return
+    end
+    local markdown = readFile(doc_path)
+    if not markdown then
+        self:showMessage(T(_("Could not read %1."), doc_path), 5)
+        return
+    end
+    local note, note_text, expected = scribeNoteFor(doc_path, topic)
+    if not note then
+        self:showMessage(T(
+            _("No Ink Away note for %1. Expected %2 or %3; write the note first."),
+            topic, expected.pointer, expected.fallback
+        ), 8)
+        return
+    end
+    local body = scribePayload(topic, markdown, note_text)
+    local config, problem = loadScribeConfig()
+    if not config then
+        local spooled = spoolScribe(topic, body)
+        self:showMessage(problem .. " " .. (spooled
+            and _("The note is spooled and will be retried once scribe is set up.")
+            or _("The note could not be spooled either.")), 9)
+        return
+    end
+    if not networkOnline() then
+        local spooled = spoolScribe(topic, body)
+        self:showMessage(spooled
+            and T(_("No network, so %1 is spooled. Turn on Wi-Fi, then use Retry spooled scribe submissions."), topic)
+            or T(_("No network and %1 could not be spooled."), topic), 8)
+        return
+    end
+    self:deliverScribe(topic, body, config)
+end
+
+--- POST one scribe payload and spool it when it does not come back 200/201.
+--- @return true when scribe accepted the submission
+function Plansubmit:deliverScribe(topic, body, config)
+    local ok, code, response = postJsonTo(config, body)
+    if ok and (code == 200 or code == 201) then
+        local id = responseId(response)
+        self:showMessage(id
+            and T(_("Sent %1 to scribe (id %2)."), topic, id)
+            or T(_("Sent %1 to scribe."), topic), 5)
+        return true
+    end
+    local reason = ok and T(_("HTTP %1"), tostring(code)) or _("network error")
+    local spooled = spoolScribe(topic, body)
+    self:showMessage(spooled
+        and T(_("%1 not delivered to scribe (%2); spooled for retry."), topic, reason)
+        or T(_("%1 not delivered to scribe (%2) and could not be spooled."), topic, reason), 7)
+    return false
+end
+
+--- Re-post every spooled scribe payload; keep whatever does not go through.
+function Plansubmit:retryScribeSpool()
+    local names = listScribeSpool()
+    if #names == 0 then
+        self:showMessage(_("No spooled scribe submissions."), 4)
+        return
+    end
+    local config, problem = loadScribeConfig()
+    if not config then
+        self:showMessage(T(_("%1 %2 submission(s) stay spooled."), problem, #names), 9)
+        return
+    end
+    if not networkOnline() then
+        self:showMessage(T(_("No network; %1 spooled submission(s) kept."), #names), 6)
+        return
+    end
+    local sent, kept, uncleared = 0, 0, 0
+    for _, name in ipairs(names) do
+        local path = SCRIBE_SPOOL_DIR .. "/" .. name
+        local body = readFile(path)
+        if body then
+            local posted, code = postJsonTo(config, body)
+            if posted and (code == 200 or code == 201) then
+                sent = sent + 1
+                if not os.remove(path) then
+                    uncleared = uncleared + 1
+                end
+            else
+                kept = kept + 1
+            end
+        else
+            kept = kept + 1
+        end
+    end
+    local message = T(_("Scribe spool: %1 sent, %2 kept."), sent, kept)
+    if uncleared > 0 then
+        message = message .. " " .. T(_("%1 sent but not removed; delete them by hand."), uncleared)
+    end
+    self:showMessage(message, 8)
+end
+
 function Plansubmit:addToMainMenu(menu_items)
     menu_items.plansubmit = {
         text = _("Plan submit"),
@@ -348,6 +719,27 @@ function Plansubmit:addToMainMenu(menu_items)
                 text_func = function()
                     local config = loadConfig()
                     return config and T(_("Host: %1"), config.url) or _("Host: not configured")
+                end,
+                enabled_func = function()
+                    return false
+                end,
+            },
+            {
+                text = _("Submit note to scribe"),
+                callback = function()
+                    self:submitToScribe()
+                end,
+            },
+            {
+                text = _("Retry spooled scribe submissions"),
+                callback = function()
+                    self:retryScribeSpool()
+                end,
+            },
+            {
+                text_func = function()
+                    local config = loadScribeConfig()
+                    return config and T(_("Scribe: %1"), config.base) or _("Scribe: not configured")
                 end,
                 enabled_func = function()
                     return false

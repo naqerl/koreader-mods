@@ -69,13 +69,17 @@ scp patches/*.lua root@kindle:/mnt/us/koreader/patches/
 
 Pushes the open plan and its Ink Away note to the DSH host, so a review is
 delivered while the device is awake instead of waiting for the host to poll the
-Kindle over SSH.
+Kindle over SSH. A second target, **scribe**, takes the same plan and note over
+a different endpoint.
 
 Menu: **Plan submit** →
 
 - **Submit this plan to the host** — the plan currently open in the reader plus
   the `.inkaway` note attached to it, POSTed as JSON with a bearer token.
 - **Submit all queued plans** — retries whatever could not be delivered.
+- **Submit note to scribe** — the open plan plus its note to
+  `<base>/v1/annotations/ink`, see [Scribe target](#scribe-target).
+- **Retry spooled scribe submissions** — re-posts the scribe spool.
 
 Delivery goes to `POST /plans-kindle/api/submit` (host plugin
 [plans-kindle](https://github.com/naqerl/plans-kindle)), which answers `200
@@ -107,6 +111,42 @@ Prerequisites: the host must be reachable from the device (the default URL is a
 Tailscale-only DSH behind its trusted-host fence), and the `plans-kindle` host
 plugin must be enabled in the profile that serves it — otherwise the endpoint
 answers 404 and the device keeps queueing.
+
+### Scribe target
+
+`Submit note to scribe` posts the open plan's markdown and its raw Ink Away file
+to scribe, which publishes a `review.annotation` for the host to pick up:
+
+```json
+{"topic":"<plan>","intent":"revise","md":"<markdown>","note":"<.inkaway text>","pages":3}
+```
+
+`POST <base>/v1/annotations/ink` with `Content-Type: application/json` and
+`Authorization: Bearer <token>`. `pages` comes from the note's `["toc"]={["n"]=…}`
+when the file carries one and is omitted otherwise (older single-canvas notes).
+
+The target has its own config, created once by hand on the device:
+
+```sh
+mkdir -p /mnt/us/koreader/plansubmit
+printf '%s\n%s\n' 'https://scribe.naqerl.com' '<scribe device token>' \
+    > /mnt/us/koreader/plansubmit/scribe.txt
+```
+
+Line 1 is the base URL (a full `…/v1/annotations/ink` endpoint is accepted too),
+line 2 the device token. The file is independent of the host config, so a
+missing or broken `scribe.txt` only disables scribe.
+
+The note is resolved like the host target's: `<plan>.sdr/inkaway.lua` first, and
+the path it points at; then `/mnt/us/koreader/ink away/Book notes/<plan>.inkaway`.
+If neither exists the action refuses and names both paths — an empty note is
+never submitted.
+
+Anything scribe does not accept (no Wi-Fi, non-200/201 answer, missing config)
+is written to `/mnt/us/koreader/plansubmit/spool/<plan>-<epoch>.json` and retried
+by **Retry spooled scribe submissions**, which deletes the files it delivered and
+keeps the rest. The payloads contain no token, so the spool is safe to copy off
+the device for debugging.
 
 Security note: the token is a device-side bearer secret sitting in plaintext on
 the Kindle. It only permits *submitting* plans, not reading or deleting them,
