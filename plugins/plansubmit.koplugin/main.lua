@@ -39,6 +39,7 @@ local InfoMessage = require("ui/widget/infomessage")
 local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local logger = require("logger")
 local ltn12 = require("ltn12")
 local socket_http = require("socket.http")
 local socket_https = require("ssl.https")
@@ -46,6 +47,10 @@ local _ = require("gettext")
 local T = require("ffi/util").template
 
 local PLANS_DIR = "/mnt/us/documents/plans"
+-- KOReader resolves the open document under the real mount (`/mnt/base-us/...`
+-- on this device) while hosts write plans under `/mnt/us/...`; both are the
+-- same directory, so match plans after the mount point instead of by literal.
+local PLAN_PATH_PATTERN = "^/mnt/[^/]+/documents/plans/(.+)$"
 
 -- Scribe: a second submit target, configured out of band on the device.
 local SCRIBE_CONFIG_FILE = "/mnt/us/koreader/plansubmit/scribe.txt"
@@ -183,6 +188,25 @@ end
 
 local function planName(doc_path)
     return doc_path and doc_path:match("([^/]+)%.md$")
+end
+
+--- Scribe calls its subject a topic, and it is not the file name: the plan is
+--- submitted to scribe first (`review_submit`), which hands back a `t_...` id.
+--- That id is written by the host next to the plan (`<plan>.sdr/scribe-topic`)
+--- or inline in the markdown; the file stem is only a last-resort fallback.
+local function planTopic(doc_path)
+    local stem = doc_path:gsub("%.md$", "")
+    local sidecar = readFile(stem .. ".sdr/scribe-topic")
+    if sidecar then
+        local id = sidecar:match("^%s*(t_[%w_%-]+)")
+        if id then return id end
+    end
+    local markdown = readFile(doc_path)
+    if markdown then
+        local id = markdown:match("<!%-%-%s*scribe%-topic:%s*(t_[%w_%-]+)")
+        if id then return id end
+    end
+    return planName(doc_path)
 end
 
 --- Build the JSON body the host endpoint accepts.
@@ -597,11 +621,13 @@ function Plansubmit:submitToScribe()
         self:showMessage(_("The open document is not a .md plan."), 4)
         return
     end
-    if doc_path:sub(1, #PLANS_DIR + 1) ~= PLANS_DIR .. "/" then
+    if not doc_path:match(PLAN_PATH_PATTERN) then
+        logger.info("plansubmit: scribe skipped, not a plan path: " .. tostring(doc_path))
         self:showMessage(T(_("Scribe only takes plans from %1."), PLANS_DIR), 5)
         return
     end
-    local topic = planName(doc_path)
+    local topic = planTopic(doc_path)
+    logger.info(string.format("plansubmit: scribe submit plan=%s topic=%s", tostring(doc_path), tostring(topic)))
     if not topic or topic == "" then
         self:showMessage(_("Could not work out the plan name."), 4)
         return
@@ -643,6 +669,7 @@ end
 function Plansubmit:deliverScribe(topic, body, config)
     local ok, code, response = postJsonTo(config, body)
     if ok and (code == 200 or code == 201) then
+        logger.info(string.format("plansubmit: scribe accepted topic=%s", tostring(topic)))
         local id = responseId(response)
         self:showMessage(id
             and T(_("Sent %1 to scribe (id %2)."), topic, id)
@@ -650,6 +677,16 @@ function Plansubmit:deliverScribe(topic, body, config)
         return true
     end
     local reason = ok and T(_("HTTP %1"), tostring(code)) or _("network error")
+    logger.info(string.format("plansubmit: scribe rejected topic=%s result=%s", tostring(topic), tostring(reason)))
+    if ok and code == 404 then
+        -- Unknown topic is a setup mistake, not a delivery problem: retrying the
+        -- same body would fail forever, so say what to fix instead of spooling.
+        self:showMessage(T(
+            _("scribe does not know %1 (HTTP 404). Submit the plan to scribe first, then write its topic id into %2."),
+            topic, PLANS_DIR
+        ), 10)
+        return false
+    end
     local spooled = spoolScribe(topic, body)
     self:showMessage(spooled
         and T(_("%1 not delivered to scribe (%2); spooled for retry."), topic, reason)
