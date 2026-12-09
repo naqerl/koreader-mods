@@ -138,20 +138,33 @@ local function jsonEscape(text)
 end
 
 --- The Ink Away note for a document, following the pointer file KOReader writes next to it.
+--- The pointer stores a path relative to KOReader's data directory (`/mnt/us/koreader`), but
+--- notes written by older versions sit next to the document; try both layouts.
 local function notePathFor(doc_path)
-    local pointer = readFile(doc_path .. ".sdr/inkaway.lua")
+    -- KOReader keeps sidecar data in `<file-without-extension>.sdr/`.
+    local pointer = readFile((doc_path:gsub("%.md$", "")) .. ".sdr/inkaway.lua")
     if not pointer then
         return nil
     end
-    local relative = pointer:match('%[%s*"notes"%s*%]%s*=%s*"([^"]+)"')
-    if not relative then
+    local target = pointer:match('%[%s*"notes"%s*%]%s*=%s*"([^"]+)"')
+    if not target then
         return nil
     end
-    if relative:sub(1, 1) == "/" then
-        return relative
+    if target:sub(1, 1) == "/" then
+        return readFile(target) and target or nil
     end
-    relative = relative:gsub("^%./", "")
-    return "/mnt/us/documents/" .. relative
+    target = target:gsub("^%./", "")
+    local candidates = {
+        DataStorage:getDataDir() .. "/" .. target,
+        (doc_path:match("^(.*)/") or "/mnt/us/documents") .. "/" .. target,
+        "/mnt/us/documents/" .. target,
+    }
+    for _, candidate in ipairs(candidates) do
+        if readFile(candidate) then
+            return candidate
+        end
+    end
+    return nil
 end
 
 local function planName(doc_path)
