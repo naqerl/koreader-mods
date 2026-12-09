@@ -12,7 +12,7 @@ Install: copy to koreader/patches/2-filemanager-auto-refresh.lua and restart
 KOReader. The "2" prefix makes it a late patch (applied after UIManager is up).
 
 Tuning: the poll interval defaults to 5 seconds. Override it (2-60 seconds) by
-adding to settings.reader.lua:
+setting fm_auto_refresh_interval in settings.reader.lua:
 
     fm_auto_refresh_interval = 10,
 
@@ -35,6 +35,10 @@ local DEFAULT_INTERVAL = 5
 local MIN_INTERVAL = 2
 local MAX_INTERVAL = 60
 
+-- Set to true to log every poll (noisy, for debugging); refresh events are
+-- always logged.
+local DEBUG = false
+
 local function getInterval()
     local interval = tonumber(G_reader_settings and G_reader_settings:readSetting("fm_auto_refresh_interval"))
         or DEFAULT_INTERVAL
@@ -46,11 +50,11 @@ local function getInterval()
     return interval
 end
 
--- A cheap, order-independent fingerprint of a directory's entries: names only,
--- because the file browser listing only shows names (plus cached metadata).
+-- Cheap, order-independent fingerprint of a directory's entries: names only,
+-- because that is what the file browser listing shows.
 local function directoryFingerprint(path)
     local ok, iter, dir_obj = pcall(lfs.dir, path)
-    if not ok or not iter then
+    if not ok or type(iter) ~= "function" then
         return nil
     end
     local names = {}
@@ -60,51 +64,46 @@ local function directoryFingerprint(path)
         end
     end
     table.sort(names)
-    return table.concat(names, "\n")
+    return #names .. ":" .. table.concat(names, "\n")
 end
 
-local function scheduleNextCheck(file_manager)
-    UIManager:scheduleIn(getInterval(), function()
-        -- The instance is gone (closed for a book, replaced by a new one): stop.
-        if FileManager.instance ~= file_manager then
-            return
-        end
+local state = {
+    path = nil,
+    file_chooser = nil,
+    fingerprint = nil,
+}
+
+local function tick()
+    local file_manager = FileManager.instance
+    if file_manager and file_manager.file_chooser then
         local file_chooser = file_manager.file_chooser
-        if not file_chooser or not file_chooser.path then
-            scheduleNextCheck(file_manager)
-            return
-        end
-
         local path = file_chooser.path
-        local fingerprint = directoryFingerprint(path)
-        if fingerprint == nil then -- unreadable for now, retry later
-            scheduleNextCheck(file_manager)
-            return
-        end
-
-        -- Navigation already refreshed the listing: just take a new baseline.
-        if path ~= file_manager._auto_refresh_path
-            or file_chooser ~= file_manager._auto_refresh_chooser then
-            file_manager._auto_refresh_path = path
-            file_manager._auto_refresh_chooser = file_chooser
-            file_manager._auto_refresh_fingerprint = fingerprint
-        elseif fingerprint ~= file_manager._auto_refresh_fingerprint then
-            file_manager._auto_refresh_fingerprint = fingerprint
-            if not file_manager.selected_files then
-                file_chooser:refreshPath()
-                logger.info(string.format("AutoRefresh: %s changed, refreshed", path))
+        if path then
+            local fingerprint = directoryFingerprint(path)
+            if DEBUG then
+                logger.info(string.format("AutoRefresh: tick path=%s fp=%s state=%s",
+                    path, fingerprint and "ok" or "nil", state.path or "-"))
+            end
+            if fingerprint == nil then
+                -- Unreadable for now; retry on the next tick.
+            elseif path ~= state.path or file_chooser ~= state.file_chooser then
+                -- Navigation refreshed the listing already: just take a baseline.
+                state.path = path
+                state.file_chooser = file_chooser
+                state.fingerprint = fingerprint
+            elseif fingerprint ~= state.fingerprint then
+                state.fingerprint = fingerprint
+                if not file_manager.selected_files then
+                    file_chooser:refreshPath()
+                    logger.info(string.format("AutoRefresh: %s changed, refreshed", path))
+                else
+                    logger.info(string.format("AutoRefresh: %s changed, deferred (select mode)", path))
+                end
             end
         end
-
-        scheduleNextCheck(file_manager)
-    end)
-end
-
-local orig_init = FileManager.init
-function FileManager:init()
-    orig_init(self)
-    if not self._auto_refresh_started then
-        self._auto_refresh_started = true
-        scheduleNextCheck(self)
     end
+    UIManager:scheduleIn(getInterval(), tick)
 end
+
+logger.info(string.format("AutoRefresh: installed, polling every %ds", getInterval()))
+UIManager:scheduleIn(getInterval(), tick)

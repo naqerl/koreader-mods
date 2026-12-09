@@ -36,7 +36,8 @@ directory (one listing per interval, no recursion) and calls the same
 * Scroll position and focus are preserved (KOReader restores them itself).
 * Skipped while select mode is active, so a selection is never disturbed.
 * Each refresh logs one `AutoRefresh: <path> changed, refreshed` line to
-  `crash.log` / stdout.
+  `crash.log` / stdout. Set `local DEBUG = true` at the top of the patch for a
+  line on every poll (noisy, only useful while debugging).
 * Removing the file turns it off; there are no other moving parts.
 
 Note that if you only want an occasional manual refresh, KOReader already has
