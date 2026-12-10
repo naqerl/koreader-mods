@@ -735,10 +735,150 @@ function Plansubmit:retryScribeSpool()
     self:showMessage(message, 8)
 end
 
+-- Pulling plans onto the device ------------------------------------------------
+-- The host no longer pushes over SSH: whatever is submitted to scribe is
+-- fetched here, on wake and on demand. The listing is TSV on purpose — a device
+-- needs one line per plan, not a JSON decoder.
+
+local SYNC_CURSOR_FILE = "/mnt/us/koreader/plansubmit/sync-cursor"
+
+local function httpGet(url, token)
+    local target = url:match("^https://") and socket_https or socket_http
+    local sink = {}
+    local headers = { ["Accept"] = "text/plain" }
+    if token then headers["Authorization"] = "Bearer " .. token end
+    local ok, answer, code = pcall(target.request, {
+        url = url, method = "GET", headers = headers,
+        sink = ltn12.sink.table(sink),
+    })
+    if not ok then return false, 0, tostring(answer) end
+    if not answer then return false, 0, tostring(code) end
+    return true, tonumber(code) or 0, table.concat(sink)
+end
+
+local function readCursor()
+    local text = readFile(SYNC_CURSOR_FILE)
+    return text and trim(text) ~= "" and trim(text) or nil
+end
+
+local function writeCursor(stamp)
+    os.execute(string.format("mkdir -p %q", SCRIBE_SPOOL_DIR))
+    local file = io.open(SYNC_CURSOR_FILE, "wb")
+    if file then file:write(stamp, "\n"); file:close() end
+end
+
+--- Parse one TSV listing line: topic, name, revision, sha, bytes, updated, url.
+local function parseLine(line)
+    local fields = {}
+    for field in (line .. "\t"):gmatch("([^\t]*)\t") do fields[#fields + 1] = field end
+    if #fields < 7 then return nil end
+    return {
+        topic = fields[1], name = fields[2], revision = tonumber(fields[3]) or 0,
+        sha = fields[4], bytes = tonumber(fields[5]) or 0,
+        updated = fields[6], url = fields[7],
+    }
+end
+
+local function writePlanFile(name, body)
+    os.execute(string.format("mkdir -p %q", PLANS_DIR))
+    local target = PLANS_DIR .. "/" .. name .. ".md"
+    local tmp = target .. ".part"
+    local file = io.open(tmp, "wb")
+    if not file then return nil end
+    file:write(body)
+    file:close()
+    os.remove(target)            -- rename over a live file, never truncate it
+    os.rename(tmp, target)
+    return target
+end
+
+local function writeTopicSidecar(name, topic)
+    local dir = PLANS_DIR .. "/" .. name .. ".sdr"
+    os.execute(string.format("mkdir -p %q", dir))
+    local file = io.open(dir .. "/scribe-topic", "wb")
+    if file then file:write(topic, "\n"); file:close() end
+end
+
+local function planDigest(path, sha)
+    -- Cheap change check: the server's short sha of the markdown is written into
+    -- the plan's sidecar, so an unchanged plan is not fetched again. Only the
+    -- listing's sha is authoritative; the local copy just remembers it.
+    local dir = path:gsub("%.md$", ".sdr")
+    local file = io.open(dir .. "/scribe-sha", "rb")
+    local current = file and file:read("*a") or nil
+    if file then file:close() end
+    return current and trim(current) == sha
+end
+
+local function writePlanDigest(path, sha)
+    local dir = path:gsub("%.md$", ".sdr")
+    os.execute(string.format("mkdir -p %q", dir))
+    local file = io.open(dir .. "/scribe-sha", "wb")
+    if file then file:write(sha, "\n"); file:close() end
+end
+
+--- Fetch every plan scribe has and write it under PLANS_DIR; returns how many
+--- files changed. Silent when offline or unconfigured: pulling is a background
+--- habit, not an error the reader should see on every wake.
+--- @param notify boolean|nil show a message even when nothing changed
+function Plansubmit:pullPlans(notify)
+    local config = loadScribeConfig()
+    if not config then return 0 end
+    if not networkOnline() then return 0 end
+    local since = readCursor()
+    local url = config.base .. "/v1/documents?format=tsv"
+    if since then url = url .. "&since=" .. since end
+    local ok, code, body = httpGet(url, config.token)
+    if not ok or code ~= 200 then
+        if notify then
+            self:showMessage(T(_("Could not reach scribe (HTTP %1)."), tostring(code)), 5)
+        end
+        return 0
+    end
+    local changed, seen, newest = 0, 0, since
+    for line in body:gmatch("[^\n]+") do
+        local item = parseLine(line)
+        if item and item.name ~= "" and item.url ~= "" then
+            seen = seen + 1
+            local target = PLANS_DIR .. "/" .. item.name .. ".md"
+            if not readFile(target) or not planDigest(target, item.sha) then
+                local got, status, markdown = httpGet(item.url, nil)
+                if got and status == 200 and #markdown > 0 then
+                    writePlanFile(item.name, markdown)
+                    writePlanDigest(target, item.sha)
+                    changed = changed + 1
+                end
+            end
+            writeTopicSidecar(item.name, item.topic)
+            if item.updated and (not newest or item.updated > newest) then
+                newest = item.updated
+            end
+        end
+    end
+    if newest and newest ~= since then writeCursor(newest) end
+    if notify or changed > 0 then
+        self:showMessage(changed > 0
+            and T(_("%1 plan(s) updated from scribe."), changed)
+            or T(_("No plan changes (%1 checked)."), seen), 4)
+    end
+    return changed
+end
+
+--- Pull on the way back from suspend: the most likely moment to have network.
+function Plansubmit:onResume()
+    self:pullPlans(false)
+end
+
+--- And once the network comes up, without waiting for a resume.
+function Plansubmit:onNetworkConnected()
+    self:pullPlans(false)
+end
+
 function Plansubmit:addToMainMenu(menu_items)
     menu_items.plansubmit = {
         text = _("Plan submit"),
         sorting_hint = "tools",
+        -- the pull entry is appended below, next to the scribe ones
         sub_item_table = {
             {
                 text = _("Submit this plan to the host"),
@@ -768,6 +908,12 @@ function Plansubmit:addToMainMenu(menu_items)
                 end,
             },
             {
+                text = _("Pull plans from scribe"),
+                callback = function()
+                    self:pullPlans(true)
+                end,
+            },
+            {
                 text = _("Retry spooled scribe submissions"),
                 callback = function()
                     self:retryScribeSpool()
@@ -790,6 +936,10 @@ function Plansubmit:init()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
+    -- Plans arrive by pull now: fetch once the UI is idle, silently.
+    UIManager:nextTick(function()
+        pcall(function() self:pullPlans(false) end)
+    end)
 end
 
 return Plansubmit
